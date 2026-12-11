@@ -19,6 +19,14 @@ inputs:
     description: npm CLI version to install globally
     required: false
     default: "11"
+  install-command:
+    description: Dependency install command; "auto" uses npm ci when package-lock.json exists, otherwise skips
+    required: false
+    default: auto
+  pack-check:
+    description: Run npm pack --dry-run before publishing (true/false)
+    required: false
+    default: "true"
   max-attempts:
     description: Maximum publish attempts for transient tlog failures
     required: false
@@ -51,11 +59,17 @@ runs:
       run: npm install --global npm@${{ inputs.npm-version }}
     - name: Install dependencies
       shell: bash
+      env:
+        INSTALL_COMMAND: ${{ inputs.install-command }}
       run: |
-        if [ -f package-lock.json ]; then
-          npm ci --omit=peer --ignore-scripts
+        if [ "$INSTALL_COMMAND" = "auto" ]; then
+          if [ -f package-lock.json ]; then
+            npm ci --omit=peer --ignore-scripts
+          else
+            echo "no package-lock.json; skipping dependency install"
+          fi
         else
-          echo "no package-lock.json; skipping npm ci"
+          eval "$INSTALL_COMMAND"
         fi
     - name: Verify tag and package name
       shell: bash
@@ -80,6 +94,10 @@ runs:
       if: ${{ inputs.run-tests == 'true' }}
       shell: bash
       run: npm test
+    - name: Pack check
+      if: ${{ inputs.pack-check == 'true' }}
+      shell: bash
+      run: npm pack --dry-run
     - name: Check whether the version is already published
       id: existing
       shell: bash
@@ -160,6 +178,8 @@ runs:
       run: |
         if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
           echo "release $RELEASE_TAG already exists"
+        elif [ -f "release-notes/$RELEASE_TAG.md" ]; then
+          gh release create "$RELEASE_TAG" --verify-tag --title "$RELEASE_TAG" --notes-file "release-notes/$RELEASE_TAG.md"
         else
-          gh release create "$RELEASE_TAG" --generate-notes --verify-tag
+          gh release create "$RELEASE_TAG" --verify-tag --title "$RELEASE_TAG" --generate-notes
         fi
