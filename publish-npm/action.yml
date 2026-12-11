@@ -1,0 +1,165 @@
+name: Publish npm package
+description: Publish an npm package with provenance and strict retries for Sigstore Rekor transparency-log errors.
+inputs:
+  package:
+    description: npm package name
+    required: true
+  tag:
+    description: Git tag to publish (for example v0.3.23)
+    required: true
+  dist-tag:
+    description: npm dist-tag
+    required: false
+    default: latest
+  node-version:
+    description: Node.js version
+    required: false
+    default: "22"
+  npm-version:
+    description: npm CLI version to install globally
+    required: false
+    default: "11"
+  max-attempts:
+    description: Maximum publish attempts for transient tlog failures
+    required: false
+    default: "4"
+  backoff-seconds:
+    description: Base backoff in seconds between tlog retries
+    required: false
+    default: "20"
+  run-tests:
+    description: Run npm test before publishing (true/false)
+    required: false
+    default: "true"
+  access:
+    description: npm access level
+    required: false
+    default: public
+runs:
+  using: composite
+  steps:
+    - uses: actions/checkout@v4
+      with:
+        ref: ${{ inputs.tag }}
+        fetch-depth: 0
+    - uses: actions/setup-node@v4
+      with:
+        node-version: ${{ inputs.node-version }}
+        registry-url: https://registry.npmjs.org
+    - name: Install npm
+      shell: bash
+      run: npm install --global npm@${{ inputs.npm-version }}
+    - name: Install dependencies
+      shell: bash
+      run: |
+        if [ -f package-lock.json ]; then
+          npm ci --omit=peer --ignore-scripts
+        else
+          echo "no package-lock.json; skipping npm ci"
+        fi
+    - name: Verify tag and package name
+      shell: bash
+      env:
+        RELEASE_TAG: ${{ inputs.tag }}
+        PACKAGE: ${{ inputs.package }}
+      run: |
+        node - <<'NODE'
+        const pkg = require('./package.json')
+        const tag = process.env.RELEASE_TAG.replace(/^v/, '')
+        if (pkg.name !== process.env.PACKAGE) {
+          console.error(`package.json name ${pkg.name} does not match ${process.env.PACKAGE}`)
+          process.exit(1)
+        }
+        if (pkg.version !== tag) {
+          console.error(`tag ${process.env.RELEASE_TAG} does not match package.json ${pkg.version}`)
+          process.exit(1)
+        }
+        console.log(`${pkg.name}@${pkg.version} tag ok`)
+        NODE
+    - name: Run tests
+      if: ${{ inputs.run-tests == 'true' }}
+      shell: bash
+      run: npm test
+    - name: Check whether the version is already published
+      id: existing
+      shell: bash
+      env:
+        PACKAGE: ${{ inputs.package }}
+      run: |
+        VERSION="$(node -p "require('./package.json').version")"
+        LIVE="$(npm view "$PACKAGE@$VERSION" version 2>/dev/null || true)"
+        if [ "$LIVE" = "$VERSION" ]; then
+          echo "$PACKAGE@$VERSION is already live; skipping publish"
+          echo "skip=true" >> "$GITHUB_OUTPUT"
+        fi
+    - name: Publish to npm with tlog retries
+      if: ${{ steps.existing.outputs.skip != 'true' }}
+      shell: bash
+      env:
+        PACKAGE: ${{ inputs.package }}
+        DIST_TAG: ${{ inputs.dist-tag }}
+        ACCESS: ${{ inputs.access }}
+        MAX_ATTEMPTS: ${{ inputs.max-attempts }}
+        BACKOFF_SECONDS: ${{ inputs.backoff-seconds }}
+      run: |
+        set -u
+        VERSION="$(node -p "require('./package.json').version")"
+        attempt=1
+        while [ "$attempt" -le "$MAX_ATTEMPTS" ]; do
+          echo "::group::npm publish attempt $attempt/$MAX_ATTEMPTS"
+          set +e
+          npm publish --provenance --access "$ACCESS" --tag "$DIST_TAG" 2>&1 | tee publish-attempt.log
+          status=${PIPESTATUS[0]}
+          set -e
+          echo "::endgroup::"
+          if [ "$status" -eq 0 ]; then
+            echo "published $PACKAGE@$VERSION"
+            exit 0
+          fi
+          LIVE="$(npm view "$PACKAGE@$VERSION" version 2>/dev/null || true)"
+          if [ "$LIVE" = "$VERSION" ]; then
+            echo "$PACKAGE@$VERSION is live after a failed response; treating as success"
+            exit 0
+          fi
+          if grep -qE 'TLOG_CREATE_ENTRY_ERROR|error creating tlog entry' publish-attempt.log; then
+            if [ "$attempt" -lt "$MAX_ATTEMPTS" ]; then
+              delay=$((BACKOFF_SECONDS * attempt))
+              echo "transient Sigstore Rekor tlog failure; retrying in ${delay}s"
+              sleep "$delay"
+              attempt=$((attempt + 1))
+              continue
+            fi
+            echo "::error::npm publish still failing on Sigstore Rekor tlog after $MAX_ATTEMPTS attempts"
+            exit 1
+          fi
+          echo "::error::npm publish failed with a non-tlog error"
+          exit 1
+        done
+    - name: Wait for the version to go live
+      if: ${{ steps.existing.outputs.skip != 'true' }}
+      shell: bash
+      env:
+        PACKAGE: ${{ inputs.package }}
+      run: |
+        VERSION="$(node -p "require('./package.json').version")"
+        for i in $(seq 1 60); do
+          LIVE="$(npm view "$PACKAGE@$VERSION" version 2>/dev/null || true)"
+          if [ "$LIVE" = "$VERSION" ]; then
+            echo "$PACKAGE@$VERSION is live"
+            exit 0
+          fi
+          sleep 10
+        done
+        echo "::error::$PACKAGE@$VERSION did not become visible on npm within 10 minutes"
+        exit 1
+    - name: Create GitHub release
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        RELEASE_TAG: ${{ inputs.tag }}
+      run: |
+        if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+          echo "release $RELEASE_TAG already exists"
+        else
+          gh release create "$RELEASE_TAG" --generate-notes --verify-tag
+        fi
